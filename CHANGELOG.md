@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/dylanclaywell/drbacklog.md/compare/drbacklog-v0.8.0...drbacklog-v0.9.0) (2026-12-08)
+
+
+### Features
+
+* **server:** add get_backlog_data and structured list_backlog_files output ([8175042](https://github.com/dylanclaywell/drbacklog.md/commit/817504216e686a5172a06db3c5e18abe44666855))
+
 ## [0.8.0](https://github.com/dylanclaywell/drbacklog.md/compare/drbacklog-v0.7.0...drbacklog-v0.8.0) (2026-11-04)
 
 
