@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { writeFile } from 'node:fs/promises';
 import { stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -47,6 +48,42 @@ const statusSchema = z.enum(['TODO', 'DONE', 'CLOSED']);
 const prioritySchema = z.enum(['HIGH', 'MEDIUM', 'LOW']);
 const _priorityValuesMatchModel = prioritySchema.options satisfies readonly TaskPriority[];
 
+// Output shapes for the structured (app-facing) results. Apps parse these, so
+// they are a contract: change them only additively.
+const taskDataSchema = z.object({
+  id: z.number().int(),
+  title: z.string(),
+  description: z.string(),
+  status: statusSchema,
+  created: z.string(),
+  resolution: z.string().optional(),
+  priority: prioritySchema.optional(),
+  epicId: z.number().int().optional(),
+});
+
+const epicDataSchema = z.object({
+  id: z.number().int(),
+  title: z.string(),
+  description: z.string(),
+});
+
+const backlogDataSchema = {
+  file: z.string().describe('Absolute path of the active backlog file.'),
+  title: z.string().describe("The backlog document's H1 title."),
+  tasks: z.array(taskDataSchema).describe('Every task, in document order.'),
+  epics: z.array(epicDataSchema),
+};
+
+const backlogFilesSchema = {
+  active: z
+    .string()
+    .nullable()
+    .describe('Absolute path of the backlog file in use, or null while the choice is ambiguous.'),
+  candidates: z
+    .array(z.string())
+    .describe('Absolute paths of the backlog files found in the project.'),
+};
+
 // Every tool takes this: the file is only migrated from the pre-rename format
 // when a caller passes migrate: true, so an old file is never rewritten
 // without an explicit, per-call opt-in (see LegacyFormatError below).
@@ -76,12 +113,30 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-function text(body: string) {
+function text(body: string): CallToolResult {
   return { content: [{ type: 'text' as const, text: body }] };
 }
 
-function errorText(body: string) {
+function errorText(body: string): CallToolResult {
   return { content: [{ type: 'text' as const, text: body }], isError: true };
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+/** A task as plain data for structured output: no passthrough lines, no undefined keys. */
+function taskData(task: Task) {
+  return {
+    id: task.id,
+    title: task.title,
+    description: task.description,
+    status: task.status,
+    created: task.created,
+    ...(task.resolution !== undefined && { resolution: task.resolution }),
+    ...(task.priority !== undefined && { priority: task.priority }),
+    ...(task.epicId !== undefined && { epicId: task.epicId }),
+  };
 }
 
 function notFound(id: number) {
@@ -102,7 +157,7 @@ function legacyFormat() {
 }
 
 /** Run a tool body, translating known store/operation errors to a text result. */
-async function handleErrors(fn: () => Promise<ReturnType<typeof text>>) {
+async function handleErrors(fn: () => Promise<CallToolResult>): Promise<CallToolResult> {
   try {
     return await fn();
   } catch (err) {
@@ -187,7 +242,7 @@ export function createServer(store: BacklogStore, options: CreateServerOptions):
   }
 
   /** Refuse to touch any file while the target is ambiguous, else run the tool body. */
-  async function guarded(fn: () => Promise<ReturnType<typeof text>>) {
+  async function guarded(fn: () => Promise<CallToolResult>): Promise<CallToolResult> {
     if (ambiguous) return errorText(chooseFileMessage(ambiguous));
     if (!(await fileExists(store.path))) return errorText(missingFileMessage());
     return handleErrors(fn);
@@ -202,8 +257,9 @@ export function createServer(store: BacklogStore, options: CreateServerOptions):
         'project. Use this when a tool reports multiple or missing backlogs, or when the tasks ' +
         'you expected are not there — a different file may hold the real backlog.',
       inputSchema: {},
+      outputSchema: backlogFilesSchema,
     },
-    () => {
+    (): CallToolResult => {
       const dir = projectDir();
       const candidates = discoverBacklogFiles(dir);
       const lines = [
@@ -217,7 +273,13 @@ export function createServer(store: BacklogStore, options: CreateServerOptions):
       if (candidates.length > 1 || ambiguous) {
         lines.push('To pick one, confirm with the user and call set_backlog_file.');
       }
-      return text(lines.join('\n'));
+      return {
+        ...text(lines.join('\n')),
+        structuredContent: {
+          active: ambiguous ? null : resolve(store.path),
+          candidates: candidates.map((c) => resolve(c)),
+        },
+      };
     },
   );
 
@@ -382,6 +444,36 @@ export function createServer(store: BacklogStore, options: CreateServerOptions):
       guarded(async () => {
         const summary = renderSummary(await store.load({ migrate }));
         return text(summary);
+      }),
+  );
+
+  server.registerTool(
+    'get_backlog_data',
+    {
+      title: 'Read the backlog as data',
+      description:
+        'Return every task and epic as structured data, for apps and tools that display the ' +
+        'backlog. The text result is only a one-line count. Agents should not use this to read ' +
+        'the backlog: use get_backlog_summary, find_tasks, or get_task instead.',
+      inputSchema: { migrate: migrateSchema },
+      outputSchema: backlogDataSchema,
+    },
+    async ({ migrate }) =>
+      guarded(async () => {
+        const doc = await store.load({ migrate });
+        const file = resolve(store.path);
+        return {
+          ...text(
+            `${plural(doc.tasks.length, 'task')}, ${plural(doc.epics.length, 'epic')} in ` +
+              `${displayPath(projectDir(), file)}.`,
+          ),
+          structuredContent: {
+            file,
+            title: doc.title,
+            tasks: doc.tasks.map(taskData),
+            epics: doc.epics.map(({ id, title, description }) => ({ id, title, description })),
+          },
+        };
       }),
   );
 

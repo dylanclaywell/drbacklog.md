@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -13,6 +13,7 @@ import { resolveBacklogLocation } from './discover.js';
 interface TextResult {
   content: { type: string; text: string }[];
   isError?: boolean;
+  structuredContent?: Record<string, unknown>;
 }
 
 function resultText(result: unknown): string {
@@ -43,13 +44,14 @@ describe('MCP server', () => {
     return (await client.callTool({ name, arguments: args })) as TextResult;
   }
 
-  it('exposes all eighteen tools', async () => {
+  it('exposes every tool', async () => {
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(names).toEqual(
       [
         'add_task',
         'export_backlog',
         'get_backlog_summary',
+        'get_backlog_data',
         'get_task',
         'move_task',
         'remove_task',
@@ -113,6 +115,70 @@ describe('MCP server', () => {
     const written = await readFile(join(dir, 'backlog.json'), 'utf8');
     const parsed = JSON.parse(written) as Array<{ id: number; title: string }>;
     expect(parsed).toEqual([expect.objectContaining({ id: 1, title: 'Login' })]);
+  });
+
+  describe('get_backlog_data', () => {
+    it('returns every task and epic as structured data, in document order', async () => {
+      await call('add_epic', { title: 'Auth overhaul', description: 'Replace sessions.' });
+      await call('add_task', { title: 'Login', description: 'OAuth2 flow.', priority: 'HIGH' });
+      await call('add_task', { title: 'Logout', description: 'Clear the session.' });
+      await call('set_task_epic', { id: 1, epicId: 1 });
+      await call('move_task', { id: 2, status: 'DONE', resolution: 'Shipped.' });
+
+      const result = await call('get_backlog_data', {});
+      expect(result.isError).toBeUndefined();
+      expect(resultText(result)).toBe('2 tasks, 1 epic in backlog.md.');
+
+      const created = new Date().toISOString().slice(0, 10);
+      expect(result.structuredContent).toEqual({
+        file: resolve(dir, 'backlog.md'),
+        title: 'DrBacklog',
+        tasks: [
+          {
+            id: 1,
+            title: 'Login',
+            description: 'OAuth2 flow.',
+            status: 'TODO',
+            created,
+            priority: 'HIGH',
+            epicId: 1,
+          },
+          {
+            id: 2,
+            title: 'Logout',
+            description: 'Clear the session.',
+            status: 'DONE',
+            created,
+            resolution: 'Shipped.',
+          },
+        ],
+        epics: [{ id: 1, title: 'Auth overhaul', description: 'Replace sessions.' }],
+      });
+    });
+
+    it('returns empty lists for an empty backlog', async () => {
+      const result = await call('get_backlog_data', {});
+      expect(resultText(result)).toBe('0 tasks, 0 epics in backlog.md.');
+      expect(result.structuredContent).toMatchObject({ tasks: [], epics: [] });
+    });
+
+    it('advertises output schemas for get_backlog_data and list_backlog_files', async () => {
+      const tools = (await client.listTools()).tools;
+      const schema = (name: string) => tools.find((t) => t.name === name)?.outputSchema;
+      expect(schema('get_backlog_data')?.required).toEqual(['file', 'title', 'tasks', 'epics']);
+      expect(schema('list_backlog_files')?.required).toEqual(['active', 'candidates']);
+    });
+  });
+
+  it('list_backlog_files reports the active file and candidates as absolute paths', async () => {
+    // Discovery only counts a file with at least one task as a candidate.
+    await call('add_task', { title: 'Login', description: 'OAuth2 flow.' });
+    const result = await call('list_backlog_files', {});
+    expect(resultText(result)).toContain('Active backlog: backlog.md');
+    expect(result.structuredContent).toEqual({
+      active: resolve(dir, 'backlog.md'),
+      candidates: [resolve(dir, 'backlog.md')],
+    });
   });
 
   describe('find_tasks', () => {
@@ -368,6 +434,21 @@ describe('MCP server with ambiguous backlogs', () => {
     expect(resultText(result)).toContain(join('docs', 'backlog.md'));
   });
 
+  it('get_backlog_data refuses with the same error as the other tools', async () => {
+    const result = await call('get_backlog_data', {});
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toBeUndefined();
+    expect(resultText(result)).toContain('set_backlog_file');
+  });
+
+  it('list_backlog_files reports no active file and every candidate', async () => {
+    const result = await call('list_backlog_files', {});
+    expect(result.structuredContent?.active).toBeNull();
+    expect([...(result.structuredContent?.candidates as string[])].sort()).toEqual(
+      [resolve(dir, 'backlog.md'), resolve(dir, 'docs', 'backlog.md')].sort(),
+    );
+  });
+
   it('set_backlog_file writes the config, switches, and unblocks the tools', async () => {
     const set = await call('set_backlog_file', { file: 'docs/backlog.md' });
     expect(set.isError).toBeUndefined();
@@ -412,6 +493,20 @@ describe('MCP server with a missing backlog', () => {
     expect(result.isError).toBe(true);
     expect(resultText(result)).toContain('create: true');
     await expect(readFile(join(dir, 'backlog.md'), 'utf8')).rejects.toThrow();
+  });
+
+  it('get_backlog_data reports the missing file as an error', async () => {
+    const result = await call('get_backlog_data');
+    expect(result.isError).toBe(true);
+    expect(resultText(result)).toContain('create: true');
+  });
+
+  it('list_backlog_files names the missing file as active, with no candidates', async () => {
+    const result = await call('list_backlog_files');
+    expect(result.structuredContent).toEqual({
+      active: resolve(dir, 'backlog.md'),
+      candidates: [],
+    });
   });
 
   it('set_backlog_file with create: true creates it and unblocks the tools', async () => {

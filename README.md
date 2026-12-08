@@ -277,7 +277,7 @@ The server never creates a backlog file on its own. When nothing pins a file
 - the resolved file doesn't exist → every tool says so and asks.
 
 The AI recovers with two tools: `list_backlog_files` shows the active and
-candidate files, and `set_backlog_file` records the user's choice in
+candidate files (also as structured data, `{ active, candidates }`, for apps), and `set_backlog_file` records the user's choice in
 `.drbacklog.json` and switches immediately (`create: true`, only after the user
 confirms, starts a new backlog).
 
@@ -362,6 +362,7 @@ only that epic's tasks. Like the other filters, this one is view only, and
 | `remove_task`         | Permanently delete a task.                                 |
 | `get_task`            | Retrieve one task's full details by id.                    |
 | `get_backlog_summary` | Compact list of all tasks by status, without the details.  |
+| `get_backlog_data`    | Every task and epic as structured data, for apps that display the backlog (agents should use the read tools above). |
 | `export_backlog`      | Export all tasks to a CSV or JSON file for external tools. |
 | `find_tasks`          | Fuzzy-search tasks by title/description, ranked best-first. |
 | `add_epic`            | Add a new epic.                                            |
